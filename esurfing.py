@@ -27,6 +27,7 @@ import ipaddress
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -54,6 +55,14 @@ EIA_PORTAL = ""
 DETECT_URLS = ["http://connect.rom.miui.com/generate_204",
                "http://www.baidu.com/",
                "http://www.qq.com/"]
+
+# 外网连通性探测目标：先用真实 IP（不受 DNS/TUN 影响）确认链路，再用域名
+IP_TARGETS = ["http://223.5.5.5/", "http://119.29.29.29/", "http://180.76.76.76/"]
+DNS_TARGETS = [("http://connect.rom.miui.com/generate_204", 204),
+               ("http://www.gstatic.com/generate_204", 204),
+               ("http://www.baidu.com/", 200)]
+PORTAL_MARKS = (b"wlanuserip", b"wlanacip", b"index.cgi", b"cdcportal",
+                "认证".encode("utf-8"))
 
 # ---------------------------------------------------------------------------
 # double AES-128-CBC：两层 AES-128，IV 前缀 + 零填充，输出大写 hex
@@ -676,21 +685,98 @@ def _is_ipv4(s):
         return False
 
 
-def probe_online(ip=None, timeout=6):
-    """能直接拿到外网页面（200 且不是门户跳转页）说明已经放行"""
-    for host in ("www.baidu.com", "www.qq.com"):
-        try:
-            conn = http.client.HTTPConnection(host, 80, timeout=timeout,
-                                              source_address=(ip, 0) if ip else None)
-            conn.request("GET", "/", headers={"User-Agent": "Mozilla/5.0"})
-            r = conn.getresponse()
-            body = r.read(256)
-            conn.close()
-            if r.status == 200 and b"<html" in body.lower():
-                return True
-        except Exception:
-            continue
-    return False
+def _is_local_ip(ip):
+    """这个地址还挂在本机上吗（DHCP 换过地址后旧 IP 就绑不上了）"""
+    if not ip:
+        return False
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _probe_one(url, src=None, timeout=5, depth=0):
+    """GET 一个 URL，返回 (verdict, detail)；verdict = online / portal / fail"""
+    m = re.match(r"http://([^/:]+)(?::(\d+))?(/.*)$", url)
+    if not m:
+        return "fail", "URL 非法: %s" % url
+    host, port, path = m.group(1), int(m.group(2) or 80), m.group(3)
+    t0 = time.time()
+    try:
+        conn = http.client.HTTPConnection(
+            host, port, timeout=timeout,
+            source_address=(src, 0) if src else None)
+        conn.request("GET", path, headers={"User-Agent": "Mozilla/5.0",
+                                           "Connection": "close"})
+        r = conn.getresponse()
+        st, loc = r.status, (r.getheader("Location") or "")
+        body = r.read(2048)
+        conn.close()
+    except Exception as e:
+        return "fail", "%s: %s" % (host, e.__class__.__name__)
+    ms = (time.time() - t0) * 1000
+    if st in (301, 302, 303, 307, 308):
+        low = loc.lower()
+        if any(k in low for k in ("wlanuserip", "index.cgi", "cdcportal")):
+            return "portal", "%s -> %s（门户劫持）" % (host, loc[:80])
+        if depth < 2 and loc.startswith("http://"):
+            return _probe_one(loc, src, timeout, depth + 1)
+        return "fail", "%s 跳转到 %s" % (host, loc[:80] or "-")
+    if st == 204:
+        return "online", "%s 204（%.0fms）" % (host, ms)
+    if st == 200:
+        low = body.lower()
+        if any(k in low for k in PORTAL_MARKS):
+            return "portal", "%s 返回门户页" % host
+        return "online", "%s 200（%.0fms）" % (host, ms)
+    if 200 < st < 500:
+        return "online", "%s HTTP %s（%.0fms）" % (host, st, ms)
+    return "fail", "%s HTTP %s" % (host, st)
+
+
+def probe_status(ip=None, timeout=5):
+    """返回 (verdict, detail)。verdict: online / portal / fail
+
+    注意：不要一上来就把源地址绑死在某张网卡上 —— 开着 TUN 代理
+    （Clash/sing-box 的 tun 模式等）时，域名会被 fake-ip 解析到 198.18.x，
+    报文要走 TUN，绑死物理网卡地址的 socket 会一路超时，误判成「外网不通」。
+    所以先用真实 IP 目标确认这条链路，再退回不绑源地址的域名探测。
+    """
+    bind = ip if _is_local_ip(ip) else None
+    fails = []
+    if bind:
+        for url in IP_TARGETS:
+            v, d = _probe_one(url, bind, timeout)
+            if v == "online":
+                return "online", d
+            if v == "portal":
+                return "portal", d
+            fails.append(d)
+    for url, _expect in DNS_TARGETS:
+        v, d = _probe_one(url, None, timeout)
+        if v == "online":
+            return "online", d + ("（走默认路由）" if bind else "")
+        if v == "portal":
+            return "portal", d
+        fails.append(d)
+    if bind:
+        for url, _expect in DNS_TARGETS:
+            v, d = _probe_one(url, bind, timeout)
+            if v == "online":
+                return "online", d
+            if v == "portal":
+                return "portal", d
+            fails.append(d)
+    return "fail", "；".join(fails[:4]) or "没有任何探测目标"
+
+
+def probe_online(ip=None, timeout=5):
+    """兼容旧调用：只知道通没通"""
+    return probe_status(ip, timeout)[0] == "online"
 
 
 def build_portal(a, ip, mac):
@@ -827,12 +913,16 @@ def main():
             time.sleep(30)
             continue
 
-        if not a.force and not (a.test_ticket or a.logout) and probe_online(ip):
-            print("[i] 网络已在线（%s），%ss 后复查" % (ip, a.check_interval))
-            if a.once:
-                return 0
-            time.sleep(a.check_interval)
-            continue
+        if not a.force and not (a.test_ticket or a.logout):
+            verdict, why = probe_status(ip)
+            if verdict == "online":
+                print("[i] 网络已在线（%s），%ss 后复查" % (why, a.check_interval))
+                if a.once:
+                    return 0
+                time.sleep(a.check_interval)
+                continue
+            print("[i] 外网%s（%s），开始认证"
+                  % ("被门户拦截" if verdict == "portal" else "不可达", why))
 
         p = build_portal(a, ip, mac)
         print("[i] %s  ip=%s  mac=%s  UA=%s" % (iface, ip, mac, p.ua))

@@ -1054,21 +1054,122 @@ class Portal(object):
 
 
 # ---------------------------------------------------------------------------
-def probe_online(ip=None, timeout=6):
-    """能直接拿到外网页面（200 且不是门户跳转页）说明已经放行"""
-    for host in ("www.baidu.com", "www.qq.com"):
-        try:
-            conn = http.client.HTTPConnection(host, 80, timeout=timeout,
-                                              source_address=(ip, 0) if ip else None)
-            conn.request("GET", "/", headers={"User-Agent": "Mozilla/5.0"})
-            r = conn.getresponse()
-            body = r.read(256)
-            conn.close()
-            if r.status == 200 and b"<html" in body.lower():
+# 外网连通性探测
+#
+# 这里有个很容易踩的坑：**不要用 source_address 绑死网卡地址**。
+# 开着 TUN 模式的代理（Clash Verge / mihomo、WireGuard、镜像 Clash 的各类
+# 客户端）时，域名被 fake-ip 解析到 198.18.x.x，数据包要走 TUN 虚拟网卡；
+# 而 Windows 的强主机发送模型不允许把「源地址绑在物理网卡上」的包从 TUN
+# 发出去，于是 socket 一路 connect timeout —— 明明网是通的，却报「外网不
+# 通」。心跳能成功是因为它连的门户服务器是真实 IP、走直连规则。
+#
+# 所以策略是：
+#   1) 先用真实 IP 目标 + 绑定本网卡地址，确认「这条链路」真的能出去
+#      （真实 IP 不经过 fake-ip，不受 TUN 影响；门户劫持会返回 302）
+#   2) 不行再用域名目标、不绑源地址探测（TUN/多出口环境走系统默认路由）
+#   3) 只有全部失败才判定不通，并把失败原因带出来，方便定位
+# ---------------------------------------------------------------------------
+IP_TARGETS = ["http://223.5.5.5/", "http://119.29.29.29/", "http://180.76.76.76/"]
+DNS_TARGETS = [("http://connect.rom.miui.com/generate_204", 204),
+               ("http://www.gstatic.com/generate_204", 204),
+               ("http://www.baidu.com/", 200)]
+PORTAL_MARKS = (b"wlanuserip", b"wlanacip", b"index.cgi", b"cdcportal",
+                "认证".encode("utf-8"))
+
+
+def _is_local_ip(ip):
+    """ip 现在是否还挂在某张网卡上（DHCP 换地址后旧 IP 就绑不上了）"""
+    if not ip:
+        return False
+    try:
+        for ad in list_adapters():
+            if ip in ad.ips:
                 return True
-        except Exception:
-            continue
-    return False
+        return False
+    except Exception:
+        return True          # 查不到就当它是好的，别误判
+
+
+def _probe_one(url, src=None, timeout=5, depth=0):
+    """GET 一个 URL，返回 (verdict, detail)；verdict = online / portal / fail"""
+    m = re.match(r"http://([^/:]+)(?::(\d+))?(/.*)$", url)
+    if not m:
+        return "fail", "URL 非法: %s" % url
+    host, port, path = m.group(1), int(m.group(2) or 80), m.group(3)
+    t0 = time.time()
+    try:
+        conn = http.client.HTTPConnection(
+            host, port, timeout=timeout,
+            source_address=(src, 0) if src else None)
+        conn.request("GET", path, headers={"User-Agent": "Mozilla/5.0",
+                                           "Connection": "close"})
+        r = conn.getresponse()
+        st, loc = r.status, (r.getheader("Location") or "")
+        body = r.read(2048)
+        conn.close()
+    except Exception as e:
+        return "fail", "%s: %s" % (host, e.__class__.__name__)
+    ms = (time.time() - t0) * 1000
+    if st in (301, 302, 303, 307, 308):
+        low = loc.lower()
+        if any(k in low for k in ("wlanuserip", "index.cgi", "cdcportal")):
+            return "portal", "%s -> %s（门户劫持）" % (host, loc[:80])
+        if depth < 2 and loc.startswith("http://"):
+            return _probe_one(loc, src, timeout, depth + 1)
+        return "fail", "%s 跳转到 %s" % (host, loc[:80] or "-")
+    if st == 204:
+        return "online", "%s 204（%.0fms）" % (host, ms)
+    if st == 200:
+        low = body.lower()
+        if any(k in low for k in PORTAL_MARKS):
+            return "portal", "%s 返回门户页" % host
+        return "online", "%s 200（%.0fms）" % (host, ms)
+    if 200 < st < 500:
+        # 比如 404 / 403，说明包已经出去并且拿到了回应，链路是通的
+        return "online", "%s HTTP %s（%.0fms）" % (host, st, ms)
+    return "fail", "%s HTTP %s" % (host, st)
+
+
+def probe_status(ip=None, timeout=5):
+    """返回 (verdict, detail)。verdict: online / portal / fail
+
+    ip 给了就优先验证「这条链路」；ip 已经不在这台机器上（DHCP 换了地址）
+    时会跳过绑定，直接用默认路由。
+    """
+    bind = ip if _is_local_ip(ip) else None
+    fails = []
+    # 1) 真实 IP + 绑定本条链路：最贴近「我这条会话到底通不通」
+    if bind:
+        for url in IP_TARGETS:
+            v, d = _probe_one(url, bind, timeout)
+            if v == "online":
+                return "online", d
+            if v == "portal":
+                return "portal", d
+            fails.append(d)
+    # 2) 域名目标、不绑源地址：TUN / 多出口环境靠系统默认路由
+    for url, _expect in DNS_TARGETS:
+        v, d = _probe_one(url, None, timeout)
+        if v == "online":
+            return "online", d + ("（走默认路由）" if bind else "")
+        if v == "portal":
+            return "portal", d
+        fails.append(d)
+    # 3) 再绑一次源地址：万一默认路由跑到了别处（热点/另一根网线）
+    if bind:
+        for url, _expect in DNS_TARGETS:
+            v, d = _probe_one(url, bind, timeout)
+            if v == "online":
+                return "online", d
+            if v == "portal":
+                return "portal", d
+            fails.append(d)
+    return "fail", "；".join(fails[:4]) or "没有任何探测目标"
+
+
+def probe_online(ip=None, timeout=5):
+    """兼容旧调用：只知道通没通"""
+    return probe_status(ip, timeout)[0] == "online"
 
 
 # ===========================================================================
@@ -1125,7 +1226,8 @@ def authenticate(a, p, acip, log):
 def session_loop(a, p, log):
     """已登录后的心跳循环；会话掉了就返回 False 让外层重来"""
     interval = 60
-    fail = 0
+    hb_fail = 0          # 心跳连续失败次数
+    net_fail = 0         # 外网探测连续失败次数（两者分开算，别互相抵消）
     next_probe = time.time() + 30
     while True:
         time.sleep(interval)
@@ -1133,30 +1235,33 @@ def session_loop(a, p, log):
             iv, code, body = p.keep()
         except Exception as e:
             log("[!] 心跳异常: %r" % e, "-")
-            fail += 1
+            hb_fail += 1
         else:
             if iv:
                 interval = max(a.interval_min, iv)
             if code in (None, "0"):
-                fail = 0
+                hb_fail = 0
                 log("[*] 心跳 OK，下一次 %ss" % interval)
             else:
-                fail += 1
+                hb_fail += 1
                 log("[!] 心跳 Error-Code=%s body=%r" % (code, body[:160]), "-")
-        if fail >= 3:
-            log("[!] 连续 %d 次心跳失败，重新认证" % fail, "-")
+        if hb_fail >= 3:
+            log("[!] 连续 %d 次心跳失败，重新认证" % hb_fail, "-")
             return False
         # 心跳通了不代表网通：每 net_check 秒真连一次外网
         if a.net_check and time.time() >= next_probe:
             next_probe = time.time() + a.net_check
-            if not probe_online(p.source_ip):
-                fail += 1
-                log("[!] 心跳正常但外网不通（%d/3）" % fail, "-")
-                if fail >= 2:
-                    log("[!] 判定会话已失效，重新认证", "-")
-                    return False
+            verdict, why = probe_status(p.source_ip)
+            if verdict == "online":
+                net_fail = 0
+                log("[*] 外网连通性正常（%s）" % why)
             else:
-                log("[*] 外网连通性正常")
+                net_fail += 1
+                tag = "被门户拦截" if verdict == "portal" else "探测不通"
+                log("[!] 外网%s（%d/3）：%s" % (tag, net_fail, why), "-")
+                if net_fail >= 3:
+                    log("[!] 连续 %d 次验证外网不通，重新认证" % net_fail, "-")
+                    return False
     return False
 
 
@@ -1250,8 +1355,11 @@ def cmd_status(a, log):
     print("  wlanacip: %s%s" % (acip or "(未知，将现场探测)",
                                 "  [缓存]" if not a.acip and acip else ""))
     if ip:
-        online = probe_online(ip)
-        print("  外网    : %s" % ("已认证，能直接上网" if online else "未认证 / 被门户拦着"))
+        verdict, why = probe_status(ip)
+        label = {"online": "已认证，能直接上网",
+                 "portal": "被门户拦着（未认证）",
+                 "fail": "连不上外网"}[verdict]
+        print("  外网    : %s   [%s]" % (label, why))
     print("\n  配置文件: %s" % (load_conf()[1] or "(没有，先跑 --setup)"))
     print("  日志    : %s" % LOG_PATH)
     print("  官方客户端: %s" % ("在跑（会和本脚本抢会话，建议关掉）"
@@ -1285,9 +1393,15 @@ def alive(a, log):
     acip = a.acip or cached_acip()
     log("[i] %s  ip=%s  mac=%s  gw=%s" % (ad.label, ip, mac, gw or "-"))
 
-    if not a.force and not (a.test_ticket or a.logout) and probe_online(ip):
-        log("[i] 已在线，%ss 后复查" % a.check_interval)
-        return True
+    if not a.force and not (a.test_ticket or a.logout):
+        verdict, why = probe_status(ip)
+        if verdict == "online":
+            log("[i] 已在线（%s），%ss 后复查" % (why, a.check_interval))
+            return True
+        if verdict == "portal":
+            log("[i] 被门户拦截（%s），开始认证" % why)
+        else:
+            log("[i] 外网不可达（%s），开始认证" % why)
 
     p = Portal(ip=ip, mac=mac, channel=a.channel, schoolid=a.schoolid,
                domain=a.domain, area=a.area, source_ip=ip, gwip=gw or "",
@@ -1382,6 +1496,8 @@ def main():
     ap.add_argument("--allow-official", action="store_true", help="官方客户端在跑也照样执行")
     ap.add_argument("--list", action="store_true", help="列出所有网卡")
     ap.add_argument("--status", action="store_true", help="显示状态后退出")
+    ap.add_argument("--probe", action="store_true",
+                    help="只测外网连通性（排查「心跳正常但外网不通」用）")
     ap.add_argument("--setup", action="store_true", help="交互式写配置文件")
     ap.add_argument("--install-startup", action="store_true")
     ap.add_argument("--uninstall-startup", action="store_true")
@@ -1416,6 +1532,22 @@ def main():
         return 0
     if a.status:
         return cmd_status(a, log)
+    if a.probe:
+        ad, ip, mac, gw = select(a, log)
+        bind = ip if _is_local_ip(ip) else None
+        print("网卡: %s  ip=%s  gw=%s" % (ad.label if ad else "-", ip or "-", gw or "-"))
+        if ip and not bind:
+            print("[!] %s 已经不在这台机器的网卡上了（DHCP 换过地址？）" % ip)
+        print("\n逐项探测:")
+        for url in IP_TARGETS:
+            v, d = _probe_one(url, bind, 5)
+            print("  [绑定 %-15s] %-42s %s" % (bind or "-", url, d))
+        for url, _e in DNS_TARGETS:
+            v, d = _probe_one(url, None, 5)
+            print("  [默认路由      ] %-42s %s" % (url, d))
+        verdict, why = probe_status(ip)
+        print("\n结论: %s  —— %s" % (verdict, why))
+        return 0 if verdict == "online" else 2
 
     if not acquire_single_instance():
         log("[!] 已经有一个 esurfing_win.py 在跑了，先关掉它", "-")
